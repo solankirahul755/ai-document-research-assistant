@@ -1,20 +1,27 @@
 def split_text_into_chunks(
-    text: str,
+    pages,
     chunk_size: int = 500,
     chunk_overlap: int = 100
 ):
     chunks = []
 
-    start = 0
+    for page in pages:
+        text = page["text"]
+        page_number = page["page"]
 
-    while start < len(text):
-        end = start + chunk_size
+        start = 0
 
-        chunk = text[start:end].strip()
+        while start < len(text):
+            end = start + chunk_size
 
-        if chunk:
-            chunks.append(chunk)
+            chunk = text[start:end].strip()
 
-        start += chunk_size - chunk_overlap
+            if chunk:
+                chunks.append({
+                    "text": chunk,
+                    "page": page_number
+                })
+
+            start += chunk_size - chunk_overlap
 
     return chunks

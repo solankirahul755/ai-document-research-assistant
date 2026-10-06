@@ -1,6 +1,9 @@
 import chromadb
 
-client = chromadb.PersistentClient(path="app/chroma_db")
+
+client = chromadb.PersistentClient(
+    path="app/chroma_db"
+)
 
 collection = client.get_or_create_collection(
     name="documents"
@@ -8,6 +11,7 @@ collection = client.get_or_create_collection(
 
 
 def store_embeddings(chunks, embeddings, filename):
+
     ids = [
         f"{filename}_{i}"
         for i in range(len(chunks))
@@ -15,12 +19,26 @@ def store_embeddings(chunks, embeddings, filename):
 
     collection.add(
         ids=ids,
-        documents=chunks,
+        documents=[
+            chunk["text"]
+            for chunk in chunks
+        ],
         embeddings=embeddings.tolist(),
         metadatas=[
-            {"filename": filename}
-            for _ in chunks
+            {
+                "filename": filename,
+                "page": chunk["page"]
+            }
+            for chunk in chunks
         ]
     )
 
     return len(chunks)
+
+def delete_document(filename: str):
+
+    collection.delete(
+        where={
+            "filename": filename
+        }
+    )
