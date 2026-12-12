@@ -1,1048 +1,537 @@
-import { useEffect, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkMath from "remark-math";
-import rehypeKatex from "rehype-katex";
-import "katex/dist/katex.min.css";
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import ChatPanel from "./components/ChatPanel";
+import DocumentPanel from "./components/DocumentPanel";
+import Icon from "./components/Icons";
+import {
+  askQuestion,
+  clearHistory,
+  deleteDocument,
+  fetchDocuments,
+  fetchHistory,
+  reindexDocument,
+  uploadDocuments,
+} from "./lib/api";
+import { languages, translations } from "./lib/i18n";
 import "./App.css";
 
-const API_URL = "http://127.0.0.1:8000";
+const SESSION_KEY = "documind.session-id";
+const LANGUAGE_KEY = "documind.language";
 
-/* =====================================================
-   MARKDOWN TABLE NORMALIZER
-===================================================== */
+function createSessionId() {
+  return `session-${Date.now().toString(36)}-${Math.random()
+    .toString(36)
+    .slice(2, 8)}`;
+}
 
-const normalizeMarkdownTables = (text) => {
-  if (!text || !text.includes("|")) {
-    return text;
-  }
+function readSessionId() {
+  try {
+    const stored = window.localStorage.getItem(SESSION_KEY);
 
-  let cleaned = text;
-
-  // Remove escaped pipes
-  cleaned = cleaned.replace(/\\\|/g, "|");
-
-  // Detect markdown table
-  const tableStart = cleaned.search(
-    /\|\s*[^|\n]+\s*\|\s*[^|\n]+\s*\|\s*[^|\n]+\s*\|/
-  );
-
-  if (tableStart === -1) {
-    return cleaned;
-  }
-
-  const beforeTable = cleaned.substring(0, tableStart).trim();
-
-  const tableText = cleaned.substring(tableStart);
-
-  // Find separator row
-  const separatorMatch = tableText.match(
-    /\|\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|/
-  );
-
-  if (!separatorMatch) {
-    return cleaned;
-  }
-
-  const separatorStart = separatorMatch.index;
-
-  // Header
-  const headerText = tableText.substring(
-    0,
-    separatorStart
-  );
-
-  const headerCells = headerText
-    .split("|")
-    .map((cell) => cell.trim())
-    .filter(Boolean);
-
-  if (headerCells.length < 2) {
-    return cleaned;
-  }
-
-  const columnCount = headerCells.length;
-
-  // Data after separator
-  const afterSeparator = tableText.substring(
-    separatorStart + separatorMatch[0].length
-  );
-
-  const cells = afterSeparator
-    .split("|")
-    .map((cell) => cell.trim())
-    .filter(Boolean);
-
-  const rows = [];
-
-  for (let i = 0; i < cells.length; i += columnCount) {
-    const row = cells.slice(
-      i,
-      i + columnCount
-    );
-
-    if (row.length === columnCount) {
-      rows.push(row);
+    if (stored) {
+      return stored;
     }
+
+    const created = createSessionId();
+    window.localStorage.setItem(SESSION_KEY, created);
+    return created;
+  } catch {
+    return createSessionId();
+  }
+}
+
+function readLanguage() {
+  try {
+    const stored = window.localStorage.getItem(LANGUAGE_KEY);
+    return stored && languages[stored] ? stored : "en";
+  } catch {
+    return "en";
+  }
+}
+
+function summariseUpload(results = [], t) {
+  const indexed = results.filter((item) => item.status === "indexed");
+  const skipped = results.filter((item) => item.status === "skipped");
+  const failed = results.filter((item) => item.status === "failed");
+
+  const parts = [];
+
+  if (indexed.length) {
+    parts.push(t.indexedFiles(indexed.length));
   }
 
-  // Header
-  const header =
-    `| ${headerCells.join(" | ")} |`;
-
-  // Separator
-  const separator =
-    `| ${headerCells.map(() => "---").join(" | ")} |`;
-
-  // Rows
-  const formattedRows = rows.map(
-    (row) =>
-      `| ${row.join(" | ")} |`
-  );
-
-  const formattedTable = [
-    header,
-    separator,
-    ...formattedRows,
-  ].join("\n");
-
-  if (beforeTable) {
-    return `${beforeTable}\n\n${formattedTable}`;
+  if (skipped.length) {
+    parts.push(t.alreadyUploaded(skipped.length));
   }
 
-  return formattedTable;
-};
+  if (failed.length) {
+    parts.push(t.failedFiles(failed.length));
+  }
 
+  return {
+    message: parts.join(" · ") || t.uploadFinished,
+    tone: failed.length ? (indexed.length ? "info" : "error") : "success",
+  };
+}
 
-/* =====================================================
-   LATEX NORMALIZER
-===================================================== */
+export default function App() {
+  const [documents, setDocuments] = useState([]);
+  const [selected, setSelected] = useState([]);
+  const [messages, setMessages] = useState([]);
+  const [isAsking, setIsAsking] = useState(false);
+  const [sessionId, setSessionId] = useState(readSessionId);
+  const [language, setLanguage] = useState(readLanguage);
+  const [backendDown, setBackendDown] = useState(false);
+  const [busyFilename, setBusyFilename] = useState("");
+  const [upload, setUpload] = useState({
+    busy: false,
+    progress: 0,
+    message: "",
+    tone: "info",
+  });
 
-const normalizeLatex = (text) => {
-  if (!text) return text;
-
-  let cleaned = text;
-
-  // =========================================
-  // BASIC CLEANUP
-  // =========================================
-
-  // Remove strange escaped pipes
-  cleaned = cleaned.replace(/\\\|/g, "|");
-
-  // Remove $$ followed by pipe
-  cleaned = cleaned.replace(/\$\$\s*\|/g, "$$");
-
-  // Remove pipe-only lines
-  cleaned = cleaned.replace(/^\s*\|\s*$/gm, "");
-
-  // Remove unnecessary escaped markdown stars
-  cleaned = cleaned.replace(/\\\*/g, "*");
-
-
-  // =========================================
-  // FIX MALFORMED LATEX
-  // =========================================
-
-  // 	ext {Mode } -> \text{Mode }
-  cleaned = cleaned.replace(
-    /\\text\s*\{/g,
-    "\\text{"
-  );
-
-  // Fix Mode formula
-  cleaned = cleaned.replace(
-    /\\text\{Mode\s*\}\s*\(Z\)\s*=\s*([^\n$]+)/g,
-    "$$\\text{Mode }(Z) = $1$$"
-  );
-
-  // Fix Median formula
-  cleaned = cleaned.replace(
-    /\\text\{Median\s*\}\s*\(M\)\s*=\s*([^\n$]+)/g,
-    "$$\\text{Median }(M) = $1$$"
-  );
-
-
-  // =========================================
-  // REMOVE BAD LATEX LEFTOVERS
-  // =========================================
-
-  // Example:
-  // \* $n = ...
-  // becomes:
-  // - $n = ...
-  cleaned = cleaned.replace(
-    /^\s*\\?\*\s+(?=\$)/gm,
-    "- "
-  );
-
-  // Remove duplicated markdown stars around formulas
-  cleaned = cleaned.replace(
-    /\*\*\s*\$([^$]+)\$\s*\*\*/g,
-    "$$$1$$"
-  );
-
-
-  // =========================================
-  // CLEAN HORIZONTAL RULES
-  // =========================================
-
-  cleaned = cleaned.replace(
-    /^\s*---\s*$/gm,
-    ""
-  );
-
-
-  // =========================================
-  // CLEAN EXCESSIVE NEWLINES
-  // =========================================
-
-  cleaned = cleaned.replace(
-    /\n{3,}/g,
-    "\n\n"
-  );
-
-  return cleaned.trim();
-};
-
-
-/* =====================================================
-   APP
-===================================================== */
-
-function App() {
-
-  const [selectedFile, setSelectedFile] =
-    useState(null);
-
-  const [uploadMessage, setUploadMessage] =
-    useState("");
-
-  const [documents, setDocuments] =
-    useState([]);
-
-  const [selectedDocument, setSelectedDocument] =
-    useState("");
-
-  const [question, setQuestion] =
-    useState("");
-
-  const [messages, setMessages] =
-    useState([]);
-
-  const [isAsking, setIsAsking] =
-    useState(false);
-
-  const [sessionId] =
-    useState("student-001");
-
+  const hasLoadedRef = useRef(false);
+  const initialisedRef = useRef(false);
+  const t = translations[language];
 
   /* =====================================================
-     AUTO SCROLL
+     PERSIST SESSION
   ===================================================== */
 
-  const chatEndRef = useRef(null);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SESSION_KEY, sessionId);
+    } catch {
+      // Private browsing: session simply will not persist.
+    }
+  }, [sessionId]);
 
   useEffect(() => {
+    document.documentElement.lang = languages[language].speech;
+    document.title = `DocuMind — ${t.subtitle}`;
 
-    chatEndRef.current?.scrollIntoView({
-      behavior: "smooth",
+    try {
+      window.localStorage.setItem(LANGUAGE_KEY, language);
+    } catch {
+      // The selected language remains available until the page is closed.
+    }
+  }, [language, t.subtitle]);
+
+  /* =====================================================
+     LOAD DOCUMENTS + HISTORY
+  ===================================================== */
+
+  const loadDocuments = useCallback(async ({ selectNew = false } = {}) => {
+    const data = await fetchDocuments();
+    const list = data.documents || [];
+
+    setDocuments(list);
+
+    const indexed = list
+      .filter((item) => item.indexed)
+      .map((item) => item.filename);
+
+    setSelected((previous) => {
+      const stillThere = previous.filter((name) => indexed.includes(name));
+
+      if (!hasLoadedRef.current) {
+        return indexed;
+      }
+
+      if (selectNew) {
+        return Array.from(new Set([...stillThere, ...indexed]));
+      }
+
+      return stillThere;
     });
 
-  }, [messages, isAsking]);
-
-
-  /* =====================================================
-     LOAD DOCUMENTS
-  ===================================================== */
-
-  const loadDocuments = async () => {
-
-    try {
-
-      const response = await fetch(
-        `${API_URL}/api/documents`
-      );
-
-      if (!response.ok) {
-
-        throw new Error(
-          "Could not load documents"
-        );
-
-      }
-
-      const data =
-        await response.json();
-
-      setDocuments(
-        data.documents || []
-      );
-
-    } catch (error) {
-
-      console.error(
-        "Error loading documents:",
-        error
-      );
-
-    }
-
-  };
-
-
-  useEffect(() => {
-
-    loadDocuments();
-
+    hasLoadedRef.current = true;
+    setBackendDown(false);
   }, []);
 
+  const loadHistory = useCallback(async () => {
+    try {
+      const data = await fetchHistory(sessionId);
+
+      const restored = (data.messages || [])
+        .filter((message) => message.content?.trim())
+        .slice(-40)
+        .map((message) => ({
+          role: message.role,
+          content: message.content,
+          sources: [],
+        }));
+
+      setMessages(restored);
+    } catch {
+      // A missing history endpoint should not stop the app from working.
+    }
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (initialisedRef.current) {
+      return;
+    }
+
+    initialisedRef.current = true;
+
+    (async () => {
+      try {
+        await Promise.all([loadDocuments(), loadHistory()]);
+      } catch (error) {
+        setBackendDown(true);
+        setUpload({
+          busy: false,
+          progress: 0,
+          message: error.message,
+          tone: "error",
+        });
+      }
+    })();
+  }, [loadDocuments, loadHistory]);
 
   /* =====================================================
-     FILE SELECT
+     SELECTION
   ===================================================== */
 
-  const handleFileChange = (event) => {
-
-    const file =
-      event.target.files[0];
-
-    if (!file) {
-      return;
-    }
-
-    if (
-      !file.name
-        .toLowerCase()
-        .endsWith(".pdf")
-    ) {
-
-      setUploadMessage(
-        "Only PDF files are allowed."
-      );
-
-      setSelectedFile(null);
-
-      return;
-    }
-
-    setSelectedFile(file);
-
-    setUploadMessage("");
-
-  };
-
-
-  /* =====================================================
-     UPLOAD PDF
-  ===================================================== */
-
-  const handleUpload = async () => {
-
-    if (!selectedFile) {
-
-      setUploadMessage(
-        "Please select a PDF first."
-      );
-
-      return;
-    }
-
-    const formData =
-      new FormData();
-
-    formData.append(
-      "file",
-      selectedFile
+  const toggleDocument = (filename) => {
+    const target = documents.find(
+      (document) => document.filename === filename,
     );
 
-    try {
-
-      setUploadMessage(
-        "Uploading and processing..."
-      );
-
-      const response =
-        await fetch(
-          `${API_URL}/api/upload`,
-          {
-            method: "POST",
-            body: formData,
-          }
-        );
-
-      const data =
-        await response.json();
-
-      if (!response.ok) {
-
-        throw new Error(
-          data.detail ||
-          "Upload failed"
-        );
-
-      }
-
-      setUploadMessage(
-        `Uploaded successfully: ${data.filename}`
-      );
-
-      setSelectedFile(null);
-
-      await loadDocuments();
-
-    } catch (error) {
-
-      setUploadMessage(
-        `Error: ${error.message}`
-      );
-
+    if (target && !target.indexed) {
+      setUpload({
+        busy: false,
+        progress: 0,
+        message: t.reindexBeforeChat,
+        tone: "info",
+      });
+      return;
     }
 
+    setSelected((previous) =>
+      previous.includes(filename)
+        ? previous.filter((name) => name !== filename)
+        : [...previous, filename],
+    );
   };
 
+  const selectAll = () => {
+    setSelected(
+      documents
+        .filter((document) => document.indexed)
+        .map((document) => document.filename),
+    );
+  };
+
+  const clearSelection = () => setSelected([]);
 
   /* =====================================================
-     DELETE DOCUMENT
+     UPLOAD
   ===================================================== */
 
-  const handleDelete = async (
-    filename
-  ) => {
+  const handleUpload = async (files) => {
+    setUpload({
+      busy: true,
+      progress: 0,
+      message: t.uploadingFiles(files.length),
+      tone: "info",
+    });
 
     try {
+      const data = await uploadDocuments(files, (progress) => {
+        setUpload((previous) => ({ ...previous, progress }));
+      });
 
-      const response =
-        await fetch(
-          `${API_URL}/api/documents/${encodeURIComponent(
-            filename
-          )}`,
-          {
-            method: "DELETE",
-          }
-        );
+      const summary = summariseUpload(data?.results, t);
+      const failures = (data?.results || [])
+        .filter((item) => item.status === "failed")
+        .map((item) => `${item.filename}: ${item.message}`);
 
-      const data =
-        await response.json();
+      setUpload({
+        busy: false,
+        progress: 100,
+        message: failures.length
+          ? `${summary.message}. ${failures.join(" ")}`
+          : summary.message,
+        tone: summary.tone,
+      });
 
-      if (!response.ok) {
-
-        throw new Error(
-          data.detail ||
-          "Delete failed"
-        );
-
-      }
-
-      setUploadMessage(
-        data.message
-      );
-
-      if (
-        selectedDocument === filename
-      ) {
-
-        setSelectedDocument("");
-
-        setMessages([]);
-
-      }
-
-      await loadDocuments();
-
+      await loadDocuments({ selectNew: true });
     } catch (error) {
+      setUpload({
+        busy: false,
+        progress: 0,
+        message: error.message,
+        tone: "error",
+      });
 
-      setUploadMessage(
-        `Error: ${error.message}`
-      );
-
+      if (error.message.includes("Cannot reach")) {
+        setBackendDown(true);
+      }
     }
-
   };
 
-
   /* =====================================================
-     SELECT DOCUMENT
+     DELETE / RE-INDEX
   ===================================================== */
 
-  const handleSelectDocument = (
-    filename
-  ) => {
-
-    setSelectedDocument(
-      filename
+  const handleDelete = async (filename) => {
+    const confirmed = window.confirm(
+      t.confirmDelete(filename),
     );
 
-    setMessages([]);
+    if (!confirmed) {
+      return;
+    }
 
+    try {
+      await deleteDocument(filename);
+
+      setSelected((previous) =>
+        previous.filter((name) => name !== filename),
+      );
+      setUpload({
+        busy: false,
+        progress: 0,
+        message: t.deletedFile(filename),
+        tone: "success",
+      });
+
+      await loadDocuments();
+    } catch (error) {
+      setUpload({
+        busy: false,
+        progress: 0,
+        message: error.message,
+        tone: "error",
+      });
+    }
   };
 
+  const handleReindex = async (filename) => {
+    setBusyFilename(filename);
+
+    try {
+      const data = await reindexDocument(filename);
+
+      setUpload({
+        busy: false,
+        progress: 0,
+        message: t.reindexedFile(filename, data.chunks),
+        tone: "success",
+      });
+
+      await loadDocuments({ selectNew: data.chunks > 0 });
+    } catch (error) {
+      setUpload({
+        busy: false,
+        progress: 0,
+        message: error.message,
+        tone: "error",
+      });
+    } finally {
+      setBusyFilename("");
+    }
+  };
+
+  /* =====================================================
+     ASK
+  ===================================================== */
+
+  const handleSend = async (question) => {
+    const indexedSelection = selected.filter((name) =>
+      documents.some((document) => document.filename === name && document.indexed),
+    );
+
+    if (!indexedSelection.length || isAsking) {
+      return;
+    }
+
+    const indexedDocuments = documents.filter((document) => document.indexed);
+    const allSelected = indexedSelection.length === indexedDocuments.length;
+
+    setMessages((previous) => [
+      ...previous,
+      { role: "user", content: question },
+    ]);
+    setIsAsking(true);
+
+    try {
+      const data = await askQuestion({
+        question,
+        filenames: allSelected ? null : indexedSelection,
+        sessionId,
+        topK: allSelected && indexedDocuments.length > 1 ? 8 : 6,
+        responseLanguage: language,
+      });
+
+      setMessages((previous) => [
+        ...previous,
+        {
+          role: "assistant",
+          content: data.answer,
+          sources: data.sources || [],
+          aiMode: data.ai_mode,
+        },
+      ]);
+    } catch (error) {
+      setMessages((previous) => [
+        ...previous,
+        {
+          role: "assistant",
+          content: `**${t.couldNotAnswer}**\n\n${error.message}`,
+          sources: [],
+          error: true,
+        },
+      ]);
+    } finally {
+      setIsAsking(false);
+    }
+  };
 
   /* =====================================================
      NEW CHAT
   ===================================================== */
 
   const handleNewChat = () => {
+    const previousSession = sessionId;
 
     setMessages([]);
+    setIsAsking(false);
 
-    setQuestion("");
+    const nextSession = createSessionId();
+    setSessionId(nextSession);
 
+    // Best-effort cleanup; the new session is already isolated either way.
+    clearHistory(previousSession).catch(() => {});
   };
-
 
   /* =====================================================
-     ASK QUESTION
+     DERIVED
   ===================================================== */
 
-  const handleAsk = async () => {
+  const indexedCount = documents.filter((document) => document.indexed).length;
 
-    if (
-      !question.trim() ||
-      isAsking
-    ) {
-      return;
+  const scopeLabel = (() => {
+    if (!documents.length) {
+      return t.uploadToStart;
     }
 
-    if (!selectedDocument) {
-
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-          content:
-            "Please select a document first.",
-        },
-      ]);
-
-      return;
+    if (!selected.length) {
+      return t.noDocumentSelected;
     }
 
-    const userQuestion =
-      question.trim();
-
-    setMessages((prev) => [
-      ...prev,
-      {
-        role: "user",
-        content: userQuestion,
-      },
-    ]);
-
-    setQuestion("");
-
-    setIsAsking(true);
-
-    try {
-
-      const response =
-        await fetch(
-          `${API_URL}/api/ask`,
-          {
-            method: "POST",
-
-            headers: {
-              "Content-Type":
-                "application/json",
-            },
-
-            body: JSON.stringify({
-              question:
-                userQuestion,
-
-              top_k: 6,
-
-              filename:
-                selectedDocument,
-
-              session_id:
-                sessionId,
-            }),
-          }
-        );
-
-      const data =
-        await response.json();
-
-      if (!response.ok) {
-
-        throw new Error(
-          data.detail ||
-          "Failed to get answer"
-        );
-
-      }
-
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-
-          content:
-            data.answer,
-
-          sources:
-            data.sources || [],
-        },
-      ]);
-
-    } catch (error) {
-
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-
-          content:
-            `Error: ${error.message}`,
-        },
-      ]);
-
-    } finally {
-
-      setIsAsking(false);
-
+    if (selected.length === indexedCount) {
+      return t.allDocumentsInContext(indexedCount);
     }
 
-  };
-
+    return t.selectedDocumentsInContext(selected.length, indexedCount);
+  })();
 
   /* =====================================================
      UI
   ===================================================== */
 
   return (
-
     <div className="app">
+      <header className="app-header">
+        <div className="brand">
+          <span className="brand-mark">
+            <Icon name="spark" size={22} />
+          </span>
 
-      {/* HEADER */}
-
-      <header className="header">
-
-        <div className="header-content">
-
-          <div>
-
-            <h1>
-              AI Document Research Assistant
-            </h1>
-
-            <p>
-              Ask questions from your
-              uploaded documents
-            </p>
-
+          <div className="brand-text">
+            <h1>DocuMind</h1>
+            <p>{t.subtitle}</p>
           </div>
-
-          <button
-            className="new-chat-btn"
-            onClick={handleNewChat}
-          >
-            + New Chat
-          </button>
-
         </div>
 
+        <div className="header-controls">
+          <div className="header-tags">
+            <span className="header-tag">
+              <Icon name="layers" size={13} />
+              {t.multiPdf}
+            </span>
+            <span className="header-tag">
+              <Icon name="book" size={13} />
+              {t.pageCitations}
+            </span>
+          </div>
+
+          <label className="language-control">
+            <span className="sr-only">{t.language}</span>
+            <select
+              className="language-select"
+              aria-label={t.language}
+              value={language}
+              onChange={(event) => setLanguage(event.target.value)}
+            >
+              {Object.entries(languages).map(([code, option]) => (
+                <option key={code} value={code}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
       </header>
 
+      <main className="app-main">
+        <DocumentPanel
+          t={t}
+          documents={documents}
+          selected={selected}
+          onToggle={toggleDocument}
+          onSelectAll={selectAll}
+          onClearSelection={clearSelection}
+          onUpload={handleUpload}
+          onDelete={handleDelete}
+          onReindex={handleReindex}
+          upload={upload}
+          busyFilename={busyFilename}
+        />
 
-      <main className="main">
-
-
-        {/* DOCUMENT SECTION */}
-
-        <section className="document-section">
-
-          <h2>
-            Documents
-          </h2>
-
-
-          <div className="document-box">
-
-            <input
-              type="file"
-              accept=".pdf"
-              onChange={
-                handleFileChange
-              }
-            />
-
-
-            {selectedFile && (
-
-              <p>
-
-                Selected:{" "}
-
-                <strong>
-                  {selectedFile.name}
-                </strong>
-
-              </p>
-
-            )}
-
-
-            <button
-              className="upload-btn"
-              onClick={handleUpload}
-            >
-              Upload PDF
-            </button>
-
-
-            {uploadMessage && (
-
-              <p className="upload-message">
-
-                {uploadMessage}
-
-              </p>
-
-            )}
-
-          </div>
-
-
-          <div className="document-list">
-
-            <h3>
-              Uploaded Documents
-            </h3>
-
-
-            {documents.length === 0 ? (
-
-              <p>
-                No documents uploaded.
-              </p>
-
-            ) : (
-
-              documents.map(
-                (document) => (
-
-                  <div
-                    className={
-                      selectedDocument ===
-                      document.filename
-                        ? "document-item selected-document"
-                        : "document-item"
-                    }
-
-                    key={
-                      document.filename
-                    }
-                  >
-
-                    <button
-                      className="document-name"
-
-                      onClick={() =>
-                        handleSelectDocument(
-                          document.filename
-                        )
-                      }
-                    >
-                      📄{" "}
-                      {document.filename}
-                    </button>
-
-
-                    <button
-                      className="delete-btn"
-
-                      onClick={() =>
-                        handleDelete(
-                          document.filename
-                        )
-                      }
-                    >
-                      Delete
-                    </button>
-
-                  </div>
-
-                )
-              )
-
-            )}
-
-          </div>
-
-        </section>
-
-
-        {/* CHAT SECTION */}
-
-        <section className="chat-section">
-
-
-          <div className="chat-header">
-
-            <div>
-
-              <h2>
-                Chat
-              </h2>
-
-
-              {selectedDocument && (
-
-                <div className="selected-file">
-
-                  📄{" "}
-                  {selectedDocument}
-
-                </div>
-
-              )}
-
+        <div className="chat-column">
+          {backendDown && (
+            <div className="backend-banner">
+              <Icon name="alert" size={16} />
+              <span>
+                {t.backendOffline} <code>uvicorn app.main:app --reload</code>,{" "}
+                {t.thenReload}
+              </span>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await loadDocuments();
+                    setUpload((previous) => ({ ...previous, message: "" }));
+                  } catch {
+                    setBackendDown(true);
+                  }
+                }}
+              >
+                {t.retry}
+              </button>
             </div>
-
-
-            <button
-              className="clear-chat-btn"
-              onClick={
-                handleNewChat
-              }
-            >
-              Clear
-            </button>
-
-          </div>
-
-
-          {/* CHAT */}
-
-          <div className="chat-box">
-
-            {messages.length === 0 ? (
-
-              <div className="welcome-message">
-
-                <div className="welcome-icon">
-                  ✨
-                </div>
-
-                <h3>
-                  Welcome
-                </h3>
-
-                <p>
-                  Select a document and ask
-                  a question to get started.
-                </p>
-
-              </div>
-
-            ) : (
-
-              messages.map(
-                (message, index) => (
-
-                  <div
-                    key={index}
-
-                    className={
-                      message.role === "user"
-                        ? "message-row user-row"
-                        : "message-row assistant-row"
-                    }
-                  >
-
-                    <div
-                      className={
-                        message.role === "user"
-                          ? "message user-message"
-                          : "message assistant-message"
-                      }
-                    >
-
-                      <div className="message-content">
-
-                        <ReactMarkdown
-                          remarkPlugins={[
-                            remarkMath,
-                          ]}
-                          rehypePlugins={[
-                            rehypeKatex,
-                          ]}
-                        >
-
-                          {
-                            normalizeLatex(
-                              normalizeMarkdownTables(
-                                message.content
-                              )
-                            )
-                          }
-
-                        </ReactMarkdown>
-
-                      </div>
-
-
-                      {/* SOURCES */}
-
-                      {message.sources &&
-                        message.sources.length >
-                          0 && (
-
-                          <div className="sources">
-
-                            <div className="sources-title">
-                              Sources
-                            </div>
-
-
-                            {message.sources.map(
-                              (
-                                source,
-                                sourceIndex
-                              ) => (
-
-                                <div
-                                  className="source-item"
-                                  key={
-                                    sourceIndex
-                                  }
-                                >
-
-                                  📄{" "}
-                                  {
-                                    source.filename
-                                  }
-
-                                  {" — Page "}
-
-                                  {
-                                    source.page
-                                  }
-
-                                </div>
-
-                              )
-                            )}
-
-                          </div>
-
-                        )}
-
-                    </div>
-
-                  </div>
-
-                )
-
-              )
-
-            )}
-
-
-            {/* THINKING */}
-
-            {isAsking && (
-
-              <div className="message-row assistant-row">
-
-                <div className="message assistant-message thinking-message">
-
-                  <div className="thinking-indicator">
-
-                    <span></span>
-                    <span></span>
-                    <span></span>
-
-                  </div>
-
-                </div>
-
-              </div>
-
-            )}
-
-
-            <div
-              ref={chatEndRef}
-            />
-
-          </div>
-
-
-          {/* QUESTION INPUT */}
-
-          <div className="question-box">
-
-            <input
-              type="text"
-
-              placeholder={
-                selectedDocument
-                  ? "Ask a question..."
-                  : "Select a document first..."
-              }
-
-              value={question}
-
-              disabled={
-                !selectedDocument ||
-                isAsking
-              }
-
-              onChange={(e) =>
-                setQuestion(
-                  e.target.value
-                )
-              }
-
-              onKeyDown={(e) => {
-
-                if (
-                  e.key === "Enter" &&
-                  !e.shiftKey &&
-                  !isAsking
-                ) {
-
-                  e.preventDefault();
-
-                  handleAsk();
-
-                }
-
-              }}
-
-            />
-
-
-            <button
-              className="send-btn"
-
-              onClick={handleAsk}
-
-              disabled={
-                !question.trim() ||
-                !selectedDocument ||
-                isAsking
-              }
-            >
-
-              {isAsking
-                ? "..."
-                : "Send"}
-
-            </button>
-
-          </div>
-
-        </section>
-
+          )}
+
+          <ChatPanel
+            messages={messages}
+            t={t}
+            language={language}
+            isAsking={isAsking}
+            scopeLabel={scopeLabel}
+            onSend={handleSend}
+            onNewChat={handleNewChat}
+            disabled={!selected.length}
+          />
+        </div>
       </main>
 
+      <footer className="app-footer">
+        FastAPI · ChromaDB · sentence embeddings
+      </footer>
     </div>
-
   );
-
 }
-
-export default App;

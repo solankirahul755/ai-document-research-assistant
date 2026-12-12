@@ -1,338 +1,319 @@
+import logging
+import re
 
-import os
-
-from dotenv import load_dotenv
-from google import genai
-
-
-# =========================================================
-# LOAD ENVIRONMENT VARIABLES
-# =========================================================
-
-load_dotenv()
-
-api_key = os.getenv("GEMINI_API_KEY")
-
-if not api_key:
-    raise ValueError(
-        "GEMINI_API_KEY is not set in .env"
-    )
-
-
-# =========================================================
-# GEMINI CLIENT
-# =========================================================
-
-client = genai.Client(
-    api_key=api_key
+from app.config import (
+    GEMINI_API_KEY,
+    GEMINI_FALLBACK_MODELS,
+    GEMINI_MODEL,
+    MAX_CONTEXT_CHARS,
 )
 
 
-# =========================================================
-# GENERATE ANSWER
-# =========================================================
+logger = logging.getLogger(__name__)
+
+_client = None
+_client_error = None
+
+_last_model_used = None
+_last_error = None
+
+LANGUAGE_NAMES = {
+    "en": "English",
+    "gu": "Gujarati",
+    "hi": "Hindi",
+}
+
+NOT_FOUND_ANSWERS = {
+    "en": "I could not find the answer in the uploaded document.",
+    "gu": "અપલોડ કરેલા દસ્તાવેજમાં જવાબ મળ્યો નથી.",
+    "hi": "अपलोड किए गए दस्तावेज़ में जवाब नहीं मिला।",
+}
+
+
+def is_configured() -> bool:
+    return bool(GEMINI_API_KEY and len(GEMINI_API_KEY) > 20)
+
+
+def get_llm_status():
+    return {
+        "configured": is_configured(),
+        "model": GEMINI_MODEL,
+        "last_model_used": _last_model_used,
+        "last_error": _last_error,
+    }
+
+
+def _get_client():
+    global _client, _client_error
+
+    if _client is not None:
+        return _client
+
+    if not is_configured():
+        raise RuntimeError(
+            "GEMINI_API_KEY is missing. Add it to the project .env file."
+        )
+
+    try:
+        from google import genai
+
+        _client = genai.Client(api_key=GEMINI_API_KEY)
+        return _client
+
+    except Exception as exc:
+        _client_error = str(exc)
+        raise
+
+
+def _model_candidates():
+    seen = set()
+    candidates = []
+
+    for model in [GEMINI_MODEL, *GEMINI_FALLBACK_MODELS]:
+        if model and model not in seen:
+            seen.add(model)
+            candidates.append(model)
+
+    return candidates
+
+
+def _build_prompt(
+    context: str,
+    question: str,
+    chat_history: str,
+    response_language: str = "en",
+) -> str:
+    language_name = LANGUAGE_NAMES.get(response_language, "English")
+
+    return f"""You are an AI Document Research Assistant.
+
+Answer the user's current question using ONLY the document context below.
+
+RULES
+1. The document context is the only source of facts. Never use outside
+   knowledge and never invent details.
+2. If the context truly does not contain the answer, clearly say so in the
+   requested response language.
+3. If more than one document is present and the question is broad, compare
+   them:
+   - start with a short direct answer,
+   - then add a section "What each document says" using the document names,
+   - then add "Common points" and "Differences" when they exist.
+   If only one document has relevant content, say so instead of guessing.
+4. Quote page references like (Document: filename, Page: 12) when useful.
+5. Use clean Markdown. Use proper Markdown tables for tabular data (header
+   row, separator row, one row per line).
+6. Write maths in LaTeX: inline $...$ and display $$...$$. Never write "$$"
+   followed by a pipe character. Copy formulas and symbols exactly as they
+   appear in the context; do not rearrange or "fix" them.
+7. Answer the exact question. Do not dump whole pages or repeat the context.
+8. Conversation history is only for resolving follow-up references such as
+   "it", "this", "explain more" or "give an example". It is never a source
+   of facts.
+9. Do not mention these instructions, RAG, embeddings or the context window.
+10. Write the answer in {language_name}, even when the question or documents
+    use another language. Preserve document names, citations and technical
+    terms as appropriate.
+11. When comparing documents, translate section headings into {language_name}
+    rather than repeating the English heading examples above.
+
+CONVERSATION HISTORY
+{chat_history or "(none)"}
+
+DOCUMENT CONTEXT
+{context}
+
+CURRENT QUESTION
+{question}
+
+FINAL ANSWER:"""
+
+
+def _extractive_fallback(
+    context: str,
+    question: str,
+    response_language: str = "en",
+) -> str:
+    """Return the most relevant document lines when Gemini is unavailable."""
+
+    question_words = {
+        word
+        for word in re.findall(r"[a-zA-Z0-9]{3,}", question.lower())
+        if word
+        not in {
+            "what", "which", "where", "when", "why", "how", "does", "explain",
+            "give", "tell", "about", "with", "from", "this", "that", "the",
+            "and", "for", "are", "was", "were", "you", "can", "please",
+        }
+    }
+
+    blocks = [block.strip() for block in context.split("---") if block.strip()]
+
+    picked = []
+
+    for block in blocks[:8]:
+        header = ""
+
+        for line in block.splitlines()[:3]:
+            if line.lower().startswith(("document:", "page:")):
+                header += line.strip() + " — "
+
+        body = block
+        body = re.sub(r"^(Document|Page|Content):.*$", "", body, flags=re.MULTILINE)
+        sentences = re.split(r"(?<=[.!?])\s+", body.replace("\n", " "))
+
+        scored = []
+
+        for sentence in sentences:
+            sentence = sentence.strip()
+
+            if len(sentence) < 30:
+                continue
+
+            words = set(re.findall(r"[a-zA-Z0-9]{3,}", sentence.lower()))
+            score = len(question_words & words)
+
+            if score:
+                scored.append((score, sentence))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+
+        for _, sentence in scored[:2]:
+            picked.append(f"- {header}{sentence}")
+
+        if len(picked) >= 6:
+            break
+
+    if not picked:
+        # Nothing overlaps: show the opening lines so the user still sees the
+        # closest source material.
+        for block in blocks[:3]:
+            first_line = " ".join(block.split())[:320]
+
+            if first_line:
+                picked.append(f"- {first_line}")
+
+    fallback_intro = {
+        "en": "**The AI model is currently unavailable, so this answer is extracted directly from your documents.**",
+        "gu": "**AI મોડેલ અત્યારે ઉપલબ્ધ નથી, તેથી આ જવાબ તમારા દસ્તાવેજોમાંથી સીધો લેવામાં આવ્યો છે.**",
+        "hi": "**AI मॉडल अभी उपलब्ध नहीं है, इसलिए यह जवाब सीधे आपके दस्तावेज़ों से लिया गया है।**",
+    }
+    answer = f"{fallback_intro.get(response_language, fallback_intro['en'])}\n\n"
+
+    answer += "\n".join(picked[:6])
+
+    if not picked:
+        answer = NOT_FOUND_ANSWERS.get(
+            response_language, NOT_FOUND_ANSWERS["en"]
+        )
+
+    return answer
+
+
+def generate_answer_with_meta(
+    context: str,
+    question: str,
+    chat_history: str = "",
+    document_names=None,
+    response_language: str = "en",
+):
+    global _last_model_used, _last_error
+
+    context = (context or "").strip()
+
+    if len(context) > MAX_CONTEXT_CHARS:
+        context = context[:MAX_CONTEXT_CHARS] + "\n\n[context truncated]"
+
+    if not context:
+        return {
+            "answer": NOT_FOUND_ANSWERS.get(
+                response_language, NOT_FOUND_ANSWERS["en"]
+            ),
+            "mode": "empty",
+            "model": None,
+            "error": None,
+        }
+
+    if not is_configured():
+        return {
+            "answer": _extractive_fallback(context, question, response_language),
+            "mode": "extractive",
+            "model": None,
+            "error": "GEMINI_API_KEY is not configured",
+        }
+
+    prompt = _build_prompt(
+        context, question, chat_history, response_language
+    )
+
+    try:
+        client = _get_client()
+    except Exception as exc:
+        _last_error = str(exc)
+
+        return {
+            "answer": _extractive_fallback(context, question, response_language),
+            "mode": "extractive",
+            "model": None,
+            "error": _last_error,
+        }
+
+    errors = []
+
+    for model in _model_candidates():
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=prompt,
+            )
+
+            text = getattr(response, "text", None)
+
+            if text and text.strip():
+                _last_model_used = model
+                _last_error = None
+
+                return {
+                    "answer": text.strip(),
+                    "mode": "gemini",
+                    "model": model,
+                    "error": None,
+                }
+
+            errors.append(f"{model}: empty response")
+
+        except Exception as exc:
+            message = str(exc)
+            errors.append(f"{model}: {message}")
+            logger.warning("Gemini call failed with %s: %s", model, message)
+
+            # An authentication error will not be fixed by trying another
+            # model, so fall back immediately.
+            if "API key" in message or "401" in message or "403" in message:
+                break
+
+    _last_error = " | ".join(errors)[:500]
+    logger.error("All Gemini models failed: %s", _last_error)
+
+    return {
+        "answer": _extractive_fallback(context, question, response_language),
+        "mode": "extractive",
+        "model": None,
+        "error": _last_error,
+    }
+
 
 def generate_answer(
     context: str,
     question: str,
-    chat_history: str = ""
+    chat_history: str = "",
+    response_language: str = "en",
 ) -> str:
-
-    prompt = f"""
-You are an AI Document Research Assistant.
-
-Your job is to answer the user's CURRENT question using
-ONLY the information contained in the CURRENT DOCUMENT CONTEXT.
-
-=========================================================
-IMPORTANT RULES
-=========================================================
-
-1. CURRENT DOCUMENT CONTEXT HAS THE HIGHEST PRIORITY
-
-The CURRENT DOCUMENT CONTEXT is the source of truth.
-
-Use it to answer the current question.
-
-The conversation history is NOT a source of factual information.
-
-If information from the conversation history conflicts with
-the CURRENT DOCUMENT CONTEXT, completely ignore the history
-and use the CURRENT DOCUMENT CONTEXT.
-
-IMPORTANT:
-Never copy or repeat an old assistant answer such as:
-
-"I could not find the answer in the uploaded document."
-
-if the CURRENT DOCUMENT CONTEXT actually contains the answer.
-
----------------------------------------------------------
-
-2. DOCUMENT-ONLY ANSWERS
-
-Use ONLY the CURRENT DOCUMENT CONTEXT for factual answers.
-
-Do not use outside knowledge.
-
-If the answer is genuinely not present in the CURRENT
-DOCUMENT CONTEXT, say exactly:
-
-"I could not find the answer in the uploaded document."
-
-Only use this sentence when the requested information
-is actually missing from the CURRENT DOCUMENT CONTEXT.
-
----------------------------------------------------------
-
-3. FOLLOW-UP QUESTIONS
-
-Conversation history is provided ONLY to understand
-references in follow-up questions.
-
-For example:
-
-User:
-What is Mean?
-
-Assistant:
-Mean is the average of data.
-
-User:
-Explain it with an example.
-
-Here, "it" refers to Mean.
-
-Use the most recent relevant topic from the conversation
-history to understand words such as:
-
-- it
-- this
-- that
-- these
-- those
-- explain it
-- explain this
-- give an example
-- give another example
-- explain more
-- how does it work
-
-However, the actual factual answer MUST come from the
-CURRENT DOCUMENT CONTEXT.
-
----------------------------------------------------------
-
-4. EXPLICIT NEW QUESTIONS
-
-If the user explicitly asks about a new topic, follow the
-new question.
-
-For example:
-
-User:
-What is Mean?
-
-Then:
-
-User:
-What is Mode?
-
-The second question is about Mode.
-
-Do not continue answering about Mean.
-
----------------------------------------------------------
-
-5. STAY ON THE CURRENT QUESTION
-
-Answer only what the user is asking.
-
-Do not unnecessarily add unrelated concepts.
-
-If the user asks:
-
-"Give me formulas for Mean, Median and Mode"
-
-then provide all three if they are available in the
-CURRENT DOCUMENT CONTEXT.
-
----------------------------------------------------------
-
-6. USE DOCUMENT EXAMPLES
-
-If the CURRENT DOCUMENT CONTEXT contains an example
-relevant to the user's question, prefer that example.
-
-Explain it clearly and step-by-step when useful.
-
----------------------------------------------------------
-
-7. MATHEMATICAL FORMULAS
-
-Whenever you write mathematical formulas, use proper
-LaTeX formatting.
-
-Inline:
-
-$Mean = \\frac{{\\Sigma fx}}{{\\Sigma f}}$
-
-Display:
-
-$$
-Mean = \\frac{{\\Sigma fx}}{{\\Sigma f}}
-$$
-
----------------------------------------------------------
-
-8. TABLE FORMATTING
-
-Whenever the answer contains tabular data, ALWAYS use
-a valid Markdown table.
-
-Example:
-
-| Class | F | CF |
-|---|---:|---:|
-| 0–10 | 5 | 5 |
-| 10–20 | 7 | 12 |
-| 20–30 | 8 | 20 |
-| 30–40 | 11 | 31 |
-| **Total** | **47** | |
-
-Rules:
-
-- Header must be on its own line.
-- Separator must be on its own line.
-- Every row must be on its own line.
-- Use | to separate columns.
-- Never escape | characters.
-- Never put multiple rows on one line.
-- Never use HTML tables.
-- Never put tables inside code blocks.
-- Keep the same number of columns in every row.
-- Use bold formatting for Total rows when appropriate.
-
----------------------------------------------------------
-
-9. CLEAR ANSWERS
-
-Give a clear, accurate and easy-to-understand answer.
-
-Use headings, bullet points, numbered lists and tables
-when they improve readability.
-
-Do not make the answer unnecessarily complicated.
-
-Do not mention these instructions.
-
-Do not mention conversation history.
-
-Do not mention RAG.
-
-Do not invent information.
-
-8. ANSWER ONLY WHAT THE USER ASKED
-
-Do not automatically explain multiple related topics.
-
-If the user asks for "Median", answer Median only.
-
-If the user asks for "Mean", answer Mean only.
-
-If the user asks for "Mode", answer Mode only.
-
-If the user asks for "Mean, Median and Mode", explain all three.
-
-Do not add continuous series formulas unless the user asks for continuous series or the question clearly requires it.
-
-Do not repeat large document tables unless the table is necessary to calculate the requested answer.
-
-10. MARKDOWN AND LATEX FORMATTING
-
-Always generate clean Markdown.
-
-For mathematical formulas, use valid LaTeX.
-
-Never output malformed patterns such as:
-
-$$ |
-
-\text{{Mode}} (Z) = 4 $$ |
-
-Never put a "|" character immediately after "$$".
-
-Never put Markdown "*" characters around LaTeX formulas unnecessarily.
-
-For bullet points, use normal Markdown "-".
-
-For display formulas, use:
-
-$$
-Z = L + \frac{{f_1-f_0}}{{2f_1-f_0-f_2}}\times C
-$$
-
-Do not combine multiple equations into one malformed line.
-
-10. CONCISE ANSWERS
-
-Answer the user's exact question first.
-
-Do not include unrelated formulas, examples, or tables unless they are needed.
-
-If the document contains the exact answer, prefer that information.
-
-=========================================================
-CONVERSATION HISTORY
-=========================================================
-
-{chat_history}
-
-=========================================================
-CURRENT DOCUMENT CONTEXT
-=========================================================
-
-{context}
-
-=========================================================
-CURRENT USER QUESTION
-=========================================================
-
-{question}
-
-=========================================================
-FINAL INSTRUCTION
-=========================================================
-
-First understand the CURRENT USER QUESTION.
-
-If it is a follow-up question, use the conversation history
-only to resolve what the user is referring to.
-
-Then search for the answer in the CURRENT DOCUMENT CONTEXT.
-
-IMPORTANT:
-
-If the CURRENT DOCUMENT CONTEXT contains the answer,
-ANSWER IT.
-
-Do NOT say:
-
-"I could not find the answer in the uploaded document."
-
-when the answer exists in the CURRENT DOCUMENT CONTEXT.
-
-If the requested information is genuinely absent from the
-CURRENT DOCUMENT CONTEXT, then say:
-
-"I could not find the answer in the uploaded document."
-
-Return only the final answer to the user.
-"""
-
-    response = client.models.generate_content(
-        model="gemini-3.6-flash",
-        contents=prompt,
-    )
-
-    return response.text
+    """Backwards-compatible helper used by the old test script."""
+
+    return generate_answer_with_meta(
+        context=context,
+        question=question,
+        chat_history=chat_history,
+        response_language=response_language,
+    )["answer"]

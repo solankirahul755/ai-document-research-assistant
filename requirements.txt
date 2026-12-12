@@ -1,0 +1,19 @@
+# Core API
+fastapi==0.141.1
+uvicorn[standard]==0.52.3
+python-multipart==0.0.32
+
+# Database
+SQLAlchemy==2.0.52
+
+# PDF + retrieval
+pypdf==6.16.1
+chromadb==1.5.9
+
+# LLM
+google-genai==2.18.1
+python-dotenv==1.2.2
+
+# Optional: only needed if Chroma's ONNX embedding backend cannot load.
+# It pulls in PyTorch, so it is intentionally not required by default.
+# sentence-transformers==5.7.0
