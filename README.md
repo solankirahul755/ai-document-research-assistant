@@ -27,9 +27,6 @@ React + Vite frontend.
 - **Page citations** — every answer shows the source file and page.
 - **Follow-up aware** — “explain it with an example” keeps the previous topic.
 - **Multilingual interface and answers** — choose English, Gujarati or Hindi.
-- **Voice controls** — record questions for English, Gujarati or Hindi
-  transcription and listen to answers when the browser supports speech
-  synthesis.
 - **Clean chat UI** — Markdown, tables, LaTeX/KaTeX formulas, copy answer,
   typing indicator, suggested prompts, responsive layout.
 - **Per-session history** — stored in SQLite, cleared by “New chat”.
@@ -162,11 +159,6 @@ Response:
 unavailable, and `none` when there is nothing to answer from.
 Set the optional `response_language` field to `en`, `gu` or `hi` to choose the
 answer language; it defaults to `en`.
-
-Voice input records audio in the browser and sends it to the configured Gemini
-API for transcription. The application does not save voice recordings.
-Microphone permission and an internet connection are required. Answer playback
-uses the browser's speech synthesis support.
 
 ---
 

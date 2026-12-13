@@ -91,19 +91,6 @@ export function askQuestion({
   });
 }
 
-export function transcribeAudio(audioBlob, responseLanguage = "en") {
-  const formData = new FormData();
-  const extension = audioBlob.type.split("/")[1]?.split(";")[0] || "webm";
-
-  formData.append("audio", audioBlob, `voice.${extension}`);
-  formData.append("response_language", responseLanguage);
-
-  return request("/api/transcribe", {
-    method: "POST",
-    body: formData,
-  });
-}
-
 export function fetchHistory(sessionId) {
   return request(`/api/history/${encodeURIComponent(sessionId)}`);
 }
