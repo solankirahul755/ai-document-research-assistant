@@ -210,6 +210,54 @@ def _extractive_fallback(
     return answer
 
 
+def transcribe_audio(
+    audio_data: bytes,
+    mime_type: str,
+    response_language: str = "en",
+) -> str:
+    """Transcribe a short recording with the configured Gemini client."""
+    global _last_error
+
+    if not is_configured():
+        raise RuntimeError("GEMINI_API_KEY is not configured.")
+
+    from google.genai import types
+
+    language_name = LANGUAGE_NAMES.get(response_language, "English")
+    prompt = (
+        "Transcribe this short voice recording exactly in the language that "
+        "was spoken. Do not translate it. "
+        f"The user interface language is {language_name}; use it only as a "
+        "hint if the spoken language is ambiguous. Return only the "
+        "transcription, without commentary. If no speech is intelligible, "
+        "return an empty response."
+    )
+    client = _get_client()
+    audio_part = types.Part.from_bytes(data=audio_data, mime_type=mime_type)
+    errors = []
+    last_exception = None
+
+    for model in _model_candidates():
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=[prompt, audio_part],
+            )
+            text = getattr(response, "text", None)
+            _last_error = None
+            return text.strip() if text else ""
+        except Exception as exc:
+            last_exception = exc
+            errors.append(f"{model}: {exc}")
+            logger.warning("Audio transcription failed with %s: %s", model, exc)
+
+    _last_error = " | ".join(errors)[:500]
+    logger.error("All Gemini transcription models failed: %s", _last_error)
+    if last_exception:
+        raise RuntimeError("Gemini could not transcribe the audio.") from last_exception
+    raise RuntimeError("No Gemini models are available for transcription.")
+
+
 def generate_answer_with_meta(
     context: str,
     question: str,

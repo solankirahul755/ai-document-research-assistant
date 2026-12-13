@@ -520,6 +520,7 @@ export default function App() {
             messages={messages}
             t={t}
             language={language}
+            selectedDocuments={selected}
             isAsking={isAsking}
             scopeLabel={scopeLabel}
             onSend={handleSend}

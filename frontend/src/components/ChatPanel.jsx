@@ -3,6 +3,26 @@ import { useEffect, useRef, useState } from "react";
 import Icon from "./Icons";
 import MarkdownMessage from "./MarkdownMessage";
 import { languages } from "../lib/i18n";
+import { transcribeAudio } from "../lib/api";
+
+function groupSourcesByDocument(sources = []) {
+  const grouped = new Map();
+
+  for (const source of sources) {
+    if (!grouped.has(source.filename)) {
+      grouped.set(source.filename, new Set());
+    }
+
+    if (source.page !== undefined && source.page !== null) {
+      grouped.get(source.filename).add(source.page);
+    }
+  }
+
+  return Array.from(grouped, ([filename, pages]) => ({
+    filename,
+    pages: Array.from(pages).sort((left, right) => left - right),
+  }));
+}
 
 function MessageActions({
   content,
@@ -59,6 +79,7 @@ function MessageActions({
 export default function ChatPanel({
   t,
   language,
+  selectedDocuments,
   messages,
   isAsking,
   scopeLabel,
@@ -68,15 +89,22 @@ export default function ChatPanel({
 }) {
   const [draft, setDraft] = useState("");
   const [isListening, setIsListening] = useState(false);
+  const [isStartingVoice, setIsStartingVoice] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
   const [voiceStatus, setVoiceStatus] = useState("");
   const [voiceStatusLanguage, setVoiceStatusLanguage] = useState(language);
   const [speakingIndex, setSpeakingIndex] = useState(null);
   const endRef = useRef(null);
   const textareaRef = useRef(null);
-  const recognitionRef = useRef(null);
-  const speechRecognitionSupported =
+  const recorderRef = useRef(null);
+  const mediaStreamRef = useRef(null);
+  const audioChunksRef = useRef([]);
+  const audioTooLargeRef = useRef(false);
+  const audioRecordingFailedRef = useRef(false);
+  const discardRecordingRef = useRef(false);
+  const voiceInputSupported =
     typeof window !== "undefined" &&
-    Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+    Boolean(window.MediaRecorder && navigator.mediaDevices?.getUserMedia);
   const speechOutputSupported =
     typeof window !== "undefined" &&
     Boolean(window.speechSynthesis && window.SpeechSynthesisUtterance);
@@ -97,72 +125,175 @@ export default function ChatPanel({
   }, [draft]);
 
   useEffect(() => {
-    recognitionRef.current?.abort();
     window.speechSynthesis?.cancel();
   }, [language]);
 
   useEffect(
     () => () => {
-      recognitionRef.current?.abort();
+      discardRecordingRef.current = true;
+      if (recorderRef.current?.state === "recording") {
+        recorderRef.current.stop();
+      }
+      mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
       window.speechSynthesis?.cancel();
     },
     [],
   );
 
   const toggleVoiceInput = () => {
-    if (!speechRecognitionSupported) {
+    if (!voiceInputSupported) {
       setVoiceStatus(t.voiceInputUnsupported);
       setVoiceStatusLanguage(language);
       return;
     }
 
-    if (recognitionRef.current) {
-      recognitionRef.current.stop();
+    if (recorderRef.current?.state === "recording") {
+      recorderRef.current.stop();
       return;
     }
 
-    const SpeechRecognition =
-      window.SpeechRecognition || window.webkitSpeechRecognition;
-    const recognition = new SpeechRecognition();
-    recognition.lang = languages[language].speech;
-    recognition.interimResults = false;
-    recognition.maxAlternatives = 1;
-    recognition.onstart = () => {
-      setIsListening(true);
-      setVoiceStatus("");
-    };
-    recognition.onresult = (event) => {
-      const transcript = event.results[event.resultIndex][0].transcript.trim();
-      if (transcript) {
-        setDraft((previous) => `${previous.trim()} ${transcript}`.trim());
-        setVoiceStatus(t.voiceCaptured);
-      }
-    };
-    recognition.onerror = (event) => {
-      const permissionDenied =
-        event.error === "not-allowed" || event.error === "service-not-allowed";
-      setVoiceStatus(
-        permissionDenied ? t.voicePermissionError : t.voiceInputError,
-      );
-      setVoiceStatusLanguage(language);
-      setIsListening(false);
-      recognitionRef.current = null;
-    };
-    recognition.onend = () => {
-      setIsListening(false);
-      recognitionRef.current = null;
-    };
+    setVoiceStatus(t.voiceRequestingMic);
+    setVoiceStatusLanguage(language);
+    setIsStartingVoice(true);
 
-    recognitionRef.current = recognition;
+    navigator.mediaDevices
+      .getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      })
+      .then((stream) => {
+        mediaStreamRef.current = stream;
+        audioChunksRef.current = [];
+        audioTooLargeRef.current = false;
+        audioRecordingFailedRef.current = false;
+        discardRecordingRef.current = false;
 
-    try {
-      recognition.start();
-    } catch {
-      recognitionRef.current = null;
-      setIsListening(false);
-      setVoiceStatus(t.voiceInputError);
-      setVoiceStatusLanguage(language);
-    }
+        const supportedTypes = [
+          "audio/webm;codecs=opus",
+          "audio/webm",
+          "audio/ogg;codecs=opus",
+          "audio/ogg",
+          "audio/mp4",
+        ];
+        const mimeType = supportedTypes.find((type) =>
+          MediaRecorder.isTypeSupported(type),
+        );
+        const recorder = new MediaRecorder(
+          stream,
+          mimeType ? { mimeType } : undefined,
+        );
+        recorderRef.current = recorder;
+        recorder.onstart = () => {
+          setIsStartingVoice(false);
+          setIsListening(true);
+          setVoiceStatus(t.voiceListening);
+          setVoiceStatusLanguage(language);
+        };
+        recorder.ondataavailable = (event) => {
+          if (!event.data.size) {
+            return;
+          }
+
+          audioChunksRef.current.push(event.data);
+          const recordedSize = audioChunksRef.current.reduce(
+            (total, chunk) => total + chunk.size,
+            0,
+          );
+          if (recordedSize > 10 * 1024 * 1024) {
+            audioTooLargeRef.current = true;
+            setVoiceStatus(t.voiceAudioTooLarge);
+            setVoiceStatusLanguage(language);
+            recorder.stop();
+          }
+        };
+        recorder.onerror = () => {
+          audioRecordingFailedRef.current = true;
+          mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+          mediaStreamRef.current = null;
+          recorderRef.current = null;
+          setIsStartingVoice(false);
+          setIsListening(false);
+          setVoiceStatus(t.voiceInputError);
+          setVoiceStatusLanguage(language);
+        };
+        recorder.onstop = async () => {
+          mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+          mediaStreamRef.current = null;
+          recorderRef.current = null;
+          setIsListening(false);
+
+          if (discardRecordingRef.current || audioRecordingFailedRef.current) {
+            audioChunksRef.current = [];
+            setIsStartingVoice(false);
+            return;
+          }
+
+          if (audioTooLargeRef.current) {
+            setIsStartingVoice(false);
+            setIsTranscribing(false);
+            return;
+          }
+
+          const recording = new Blob(audioChunksRef.current, {
+            type: recorder.mimeType || "audio/webm",
+          });
+          audioChunksRef.current = [];
+
+          if (!recording.size) {
+            setIsStartingVoice(false);
+            setVoiceStatus(t.voiceNoSpeech);
+            setVoiceStatusLanguage(language);
+            return;
+          }
+
+          setIsTranscribing(true);
+          setVoiceStatus(t.voiceTranscribing);
+          setVoiceStatusLanguage(language);
+
+          try {
+            const result = await transcribeAudio(recording, language);
+            const transcript = result.transcript?.trim();
+
+            if (!transcript) {
+              setVoiceStatus(t.voiceNoSpeech);
+              setVoiceStatusLanguage(language);
+              return;
+            }
+
+            setDraft((previous) =>
+              `${previous.trim()} ${transcript}`.trim(),
+            );
+            setVoiceStatus(t.voiceCaptured);
+            setVoiceStatusLanguage(language);
+          } catch (error) {
+            setVoiceStatus(error.message || t.voiceInputError);
+            setVoiceStatusLanguage(language);
+          } finally {
+            setIsStartingVoice(false);
+            setIsTranscribing(false);
+          }
+        };
+        recorder.start(1000);
+      })
+      .catch((error) => {
+        mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+        mediaStreamRef.current = null;
+        recorderRef.current = null;
+        audioChunksRef.current = [];
+        const message =
+          error.name === "NotAllowedError" || error.name === "SecurityError"
+            ? t.voicePermissionError
+            : error.name === "NotFoundError" ||
+                error.name === "DevicesNotFoundError"
+              ? t.voiceMicNotFound
+              : t.voiceInputError;
+        setIsStartingVoice(false);
+        setVoiceStatus(message);
+        setVoiceStatusLanguage(language);
+      });
   };
 
   const toggleSpeechOutput = (content, index) => {
@@ -204,7 +335,7 @@ export default function ChatPanel({
   const composerStatus =
     voiceStatusLanguage === language && voiceStatus
       ? voiceStatus
-      : speechRecognitionSupported
+      : voiceInputSupported
         ? t.composerHint
         : t.voiceInputUnsupported;
 
@@ -244,6 +375,26 @@ export default function ChatPanel({
         </div>
       </header>
 
+      {selectedDocuments.length > 0 && (
+        <section className="selected-context" aria-label={t.selectedPdfs}>
+          <div className="selected-context-heading">
+            <Icon name="file" size={14} />
+            <span>{t.selectedPdfs}</span>
+            <span className="selected-context-count">
+              {selectedDocuments.length}
+            </span>
+          </div>
+          <div className="selected-context-list">
+            {selectedDocuments.map((filename) => (
+              <span className="selected-context-item" key={filename} title={filename}>
+                <Icon name="file" size={13} />
+                <span>{filename}</span>
+              </span>
+            ))}
+          </div>
+        </section>
+      )}
+
       <div className="chat-scroll">
         {messages.length === 0 ? (
           <div className="welcome">
@@ -272,6 +423,7 @@ export default function ChatPanel({
         ) : (
           messages.map((message, index) => {
             const isUser = message.role === "user";
+            const groupedSources = groupSourcesByDocument(message.sources);
 
             return (
               <div
@@ -299,17 +451,21 @@ export default function ChatPanel({
                     <div className="sources">
                       <span className="sources-label">{t.sources}</span>
 
-                      <div className="source-chips">
-                        {message.sources.map((source, sourceIndex) => (
-                          <span
-                            className="source-chip"
-                            key={`${source.filename}-${source.page}-${sourceIndex}`}
-                            title={`${source.filename} — page ${source.page}`}
-                          >
-                            <Icon name="file" size={12} />
-                            <span className="source-name">{source.filename}</span>
-                            <span className="source-page">{t.pageShort} {source.page}</span>
-                          </span>
+                      <div className="source-documents">
+                        {groupedSources.map(({ filename, pages }) => (
+                          <div className="source-document" key={filename}>
+                            <div className="source-document-name" title={filename}>
+                              <Icon name="file" size={14} />
+                              <span>{filename}</span>
+                            </div>
+                            <div className="source-pages">
+                              {pages.map((page) => (
+                                <span className="source-page" key={page}>
+                                  {t.pageShort} {page}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
                         ))}
                       </div>
                     </div>
@@ -367,7 +523,9 @@ export default function ChatPanel({
           ref={textareaRef}
           rows={1}
           value={draft}
-          disabled={disabled || isAsking}
+          disabled={
+            disabled || isAsking || isListening || isStartingVoice || isTranscribing
+          }
           lang={languages[language].speech}
           placeholder={
             disabled
@@ -391,26 +549,50 @@ export default function ChatPanel({
           <div className="composer-actions">
             <button
               type="button"
-              className={`voice-button ${isListening ? "is-listening" : ""}`}
-              disabled={disabled || isAsking || !speechRecognitionSupported}
+              className={`voice-button ${isListening || isStartingVoice ? "is-listening" : ""}`}
+              disabled={
+                disabled ||
+                isAsking ||
+                isStartingVoice ||
+                isTranscribing ||
+                !voiceInputSupported
+              }
               onClick={toggleVoiceInput}
               title={
-                speechRecognitionSupported
-                  ? isListening
-                    ? t.stopListening
-                    : t.startListening
+                voiceInputSupported
+                  ? isTranscribing
+                    ? t.voiceTranscribing
+                    : isListening || isStartingVoice
+                      ? t.stopListening
+                      : t.startListening
                   : t.voiceInputUnsupported
               }
-              aria-label={isListening ? t.stopListening : t.startListening}
-              aria-pressed={isListening}
+              aria-label={
+                isTranscribing
+                  ? t.voiceTranscribing
+                  : isListening || isStartingVoice
+                  ? t.stopListening
+                  : t.startListening
+              }
+              aria-pressed={isListening || isStartingVoice}
             >
-              <Icon name={isListening ? "stop" : "mic"} size={16} />
+              <Icon
+                name={isListening || isStartingVoice ? "stop" : "mic"}
+                size={16}
+              />
             </button>
 
             <button
               type="submit"
               className="send-button"
-              disabled={!draft.trim() || disabled || isAsking}
+              disabled={
+                !draft.trim() ||
+                disabled ||
+                isAsking ||
+                isListening ||
+                isStartingVoice ||
+                isTranscribing
+              }
               aria-label={t.sendQuestion}
             >
               <Icon name="send" size={16} />

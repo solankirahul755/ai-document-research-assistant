@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api.documents import router as documents_router
 from app.api.search import router as search_router
 from app.api.upload import router as upload_router
+from app.api.voice import router as voice_router
 from app.config import CORS_ORIGINS, FRONTEND_DIST
 from app.database import init_db
 from app.llm_service import get_llm_status
@@ -114,6 +115,7 @@ def health():
 app.include_router(upload_router, prefix="/api")
 app.include_router(search_router, prefix="/api")
 app.include_router(documents_router, prefix="/api")
+app.include_router(voice_router, prefix="/api")
 
 
 # =========================================================
