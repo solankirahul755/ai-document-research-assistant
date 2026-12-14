@@ -75,6 +75,18 @@ uvicorn app.main:app
 
 FastAPI serves the built React app at <http://127.0.0.1:8000/>.
 
+### 4. Free demo deployment
+
+The React frontend can be deployed to Vercel and the FastAPI backend to Render.
+Set `VITE_API_URL` in the Vercel project to the Render service URL, and set
+`GEMINI_API_KEY` and `CORS_ORIGINS` in Render to the Gemini key and Vercel
+frontend URL. Keep these values in the hosting providers' environment settings,
+not in source control.
+
+Free Render services may sleep when idle and use an ephemeral filesystem.
+Uploaded PDFs, the vector index, and chat history may be lost when the service
+restarts or redeploys.
+
 ---
 
 ## How it works
